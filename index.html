@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://api.github.com; img-src data:">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Habits">
+<title>Habits</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f5f1;--fg:#1d1f1c;--dim:#6d7069;--card:#fff;--line:#dcdad2;--yes:#23764a;--no:#b3402e}
+@media(prefers-color-scheme:dark){:root{--bg:#151714;--fg:#eceee8;--dim:#9a9e94;--card:#1f221e;--line:#353932;--yes:#2f8f5b;--no:#c4503d}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.35 system-ui,sans-serif;padding:max(20px,env(safe-area-inset-top)) 16px 40px}
+main{max-width:460px;margin:auto}
+button,input{font:inherit;color:inherit}
+button{min-height:48px;border:1px solid var(--line);border-radius:10px;background:var(--card);cursor:pointer;touch-action:manipulation}
+button:focus-visible,input:focus-visible{outline:3px solid #4c86d8;outline-offset:2px}
+h1{font-size:26px;margin:0 0 14px}
+.days{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:22px}
+.days [aria-pressed=true]{background:var(--fg);color:var(--bg)}
+.habit{padding:14px 0;border-top:1px solid var(--line)}
+.habit p{margin:0 0 10px;font-weight:600}
+.yn{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.yn .y[aria-pressed=true]{background:var(--yes);border-color:var(--yes);color:#fff}
+.yn .n[aria-pressed=true]{background:var(--no);border-color:var(--no);color:#fff}
+#msg{min-height:24px;margin:16px 0;color:var(--dim)}
+#msg.bad{color:var(--no);font-weight:600}
+label{display:block;margin:14px 0}
+input{width:100%;min-height:48px;padding:0 12px;border:1px solid var(--line);border-radius:10px;background:var(--card);margin-top:6px}
+.link{border:0;background:none;color:var(--dim);text-decoration:underline;padding:0}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+const app = document.getElementById('app');
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const cfg = () => JSON.parse(localStorage.getItem('habits-config') || 'null');
+const ymd = back => { const d = new Date(); d.setHours(12); d.setDate(d.getDate() - back);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+let habits = [], back = 0, shown = '', day = {}, queue = Promise.resolve(), pending = 0;
+
+async function api(path, options = {}) {
+  const c = cfg();
+  const r = await fetch(`https://api.github.com/repos/${c.repo}/contents/${path}`, { cache: 'no-store', ...options,
+    headers: { Authorization: `Bearer ${c.key}`, Accept: 'application/vnd.github+json' } });
+  if (r.status === 404 && !options.method) return null;
+  if (!r.ok) throw Object.assign(new Error(r.status === 401 ? 'GitHub rejected the key. It may have expired.' : `GitHub error ${r.status}`), { status: r.status });
+  return r.json();
+}
+const decode = f => JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(f.content.replace(/\s/g, '')), c => c.charCodeAt(0))));
+const encode = o => btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(o, null, 1) + '\n')));
+
+function say(text, bad) { const m = document.getElementById('msg'); if (m) { m.textContent = text; m.className = bad ? 'bad' : ''; } }
+
+// Re-reads the day before writing, so an entry made elsewhere is kept.
+async function save(date, id, value) {
+  for (let tries = 0; ; tries++) {
+    const file = await api(`entries/${date}.json`);
+    const now = file ? decode(file) : {};
+    if (now[id] === value) return now;
+    now[id] = value;
+    try {
+      await api(`entries/${date}.json`, { method: 'PUT', body: JSON.stringify({ message: `Log ${date}`, content: encode(now), ...(file && { sha: file.sha }) }) });
+      return now;
+    } catch (e) { if (tries > 3 || ![409, 422].includes(e.status)) throw e; }
+  }
+}
+
+function tap(id, value) {
+  const date = shown, before = day[id];
+  day[id] = value; pending++; draw(); say('Saving…');
+  queue = queue.then(() => save(date, id, value)).then(
+    () => { pending--; if (!pending) say('Saved'); },
+    e => { pending--; if (date === shown) { day[id] = before; draw(); } say(`Not saved: ${e.message}. Tap again to retry.`, true); });
+}
+
+function draw() {
+  const old = document.getElementById('msg');
+  const title = new Date(shown + 'T12:00').toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
+  const dayButton = (label, n) => el('button', { textContent: label, ariaPressed: String(back === n), onclick: () => { back = n; open(); } });
+  const list = habits.filter(h => (!h.start || h.start <= shown) && (!h.end || h.end >= shown));
+  app.replaceChildren(el('h1', { textContent: title }), el('div', { className: 'days' }, dayButton('Today', 0), dayButton('Yesterday', 1)),
+    ...list.map(h => {
+      if (h.type !== 'boolean') {
+        const input = el('input', { value: day[h.id] ?? '', inputMode: h.type === 'number' ? 'decimal' : 'text', onchange: () => tap(h.id, input.value) });
+        return el('div', { className: 'habit' }, el('label', {}, h.label, input));
+      }
+      const b = (text, v) => el('button', { textContent: text, className: v, ariaPressed: String(day[h.id] === v), ariaLabel: `${h.label}: ${text}`, onclick: () => tap(h.id, v) });
+      return el('div', { className: 'habit' }, el('p', { textContent: h.label }), el('div', { className: 'yn' }, b('Yes', 'y'), b('No', 'n')));
+    }),
+    ...(list.length ? [] : [el('p', { textContent: 'No habits scheduled for this day.' })]),
+    el('div', { id: 'msg', role: 'status', textContent: old?.textContent || '', className: old?.className || '' }),
+    el('button', { className: 'link', textContent: 'Change key', onclick: setup }));
+}
+
+async function open() {
+  const date = shown = ymd(back);
+  day = {}; app.replaceChildren(el('div', { id: 'msg', role: 'status', textContent: 'Loading…' }));
+  try {
+    await queue;
+    const [h, d, s] = await Promise.all([api('habits.json'), api(`entries/${date}.json`), api('status.json')]);
+    if (date !== shown) return;
+    if (!h) throw new Error('Cannot find the habit list. Check the repo name and key.');
+    habits = decode(h); day = d ? decode(d) : {}; draw();
+    const bad = s ? decode(s).mismatches : [];
+    say(bad.map(m => `Beeminder disagrees: ${m.date} ${m.label} (here: ${m.tracker}, Beeminder: ${m.beeminder})`).join('\n'), bad.length > 0);
+  } catch (e) { if (date === shown) app.replaceChildren(el('div', { id: 'msg', className: 'bad', role: 'status', textContent: e.message }),
+    el('button', { textContent: 'Try again', onclick: open }), ' ', el('button', { textContent: 'Change key', onclick: setup })); }
+}
+
+function setup() {
+  const repo = el('input', { value: cfg()?.repo || '', placeholder: 'owner/repo', autocapitalize: 'off', autocomplete: 'off' });
+  const key = el('input', { type: 'password', placeholder: 'github_pat_…', autocomplete: 'off' });
+  app.replaceChildren(el('h1', { textContent: 'Connect your data' }), el('form', { onsubmit: e => { e.preventDefault();
+      if (!repo.value.trim() || !key.value.trim()) return;
+      localStorage.setItem('habits-config', JSON.stringify({ repo: repo.value.trim(), key: key.value.trim() })); open(); } },
+    el('label', {}, 'Data repo', repo), el('label', {}, 'GitHub key', key), el('button', { textContent: 'Connect', style: 'width:100%' })),
+    el('p', { textContent: 'The key is kept in this browser and only sent to GitHub.' }));
+}
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden && cfg() && !pending && shown) { if (shown !== ymd(back)) back = 0; open(); } });
+cfg() ? open() : setup();
+</script>
+</body>
+</html>
